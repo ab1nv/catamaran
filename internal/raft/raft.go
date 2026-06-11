@@ -1,0 +1,541 @@
+package raft
+
+import (
+	"math/rand"
+	"sync"
+	"time"
+)
+
+type RaftNode struct {
+	mu sync.Mutex
+
+	id        int
+	peers     PeerSet
+	peerAddrs []string
+
+	currentTerm int64
+	votedFor    int
+	log         []LogEntry
+
+	commitIndex int
+	lastApplied int
+	state       NodeState
+
+	nextIndex  []int
+	matchIndex []int
+
+	persister          *Persister
+	applyCh            chan ApplyMsg
+	applySignal        chan struct{}
+	resetElectionTimer chan struct{}
+	stopCh             chan struct{}
+
+	snapshot *Snapshot
+}
+
+type Snapshot struct {
+	LastIncludedIndex int
+	LastIncludedTerm  int64
+	Data              map[string]string
+}
+
+func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister, applyCh chan ApplyMsg) *RaftNode {
+	log := make([]LogEntry, 1)
+	log[0] = LogEntry{Term: 0, Index: 0}
+
+	r := &RaftNode{
+		id:                 id,
+		peers:              peers,
+		peerAddrs:          peerAddrs,
+		currentTerm:        0,
+		votedFor:           -1,
+		log:                log,
+		commitIndex:        0,
+		lastApplied:        0,
+		state:              Follower,
+		nextIndex:          make([]int, len(peers)),
+		matchIndex:         make([]int, len(peers)),
+		persister:          persister,
+		applyCh:            applyCh,
+		applySignal:        make(chan struct{}, 1),
+		resetElectionTimer: make(chan struct{}, 1),
+		stopCh:             make(chan struct{}),
+	}
+
+	if persister != nil {
+		term, votedFor, logEntries, err := persister.Load()
+		if err != nil {
+			logError("failed to load persisted state, starting fresh",
+				"id", id, "error", err)
+		} else {
+			r.currentTerm = term
+			r.votedFor = votedFor
+			if logEntries != nil {
+				r.log = logEntries
+			}
+			if len(r.log) == 0 {
+				r.log = append(r.log, LogEntry{Term: 0, Index: 0})
+			}
+		}
+	}
+
+	go r.runElectionTimer()
+	go r.runApplyLoop()
+
+	logInfo("raft node started", "id", id, "term", r.currentTerm)
+	return r
+}
+
+func (r *RaftNode) Stop() {
+	close(r.stopCh)
+}
+
+func (r *RaftNode) State() NodeState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state
+}
+
+func (r *RaftNode) LeaderID() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.id
+}
+
+func (r *RaftNode) CurrentTerm() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.currentTerm
+}
+
+func (r *RaftNode) CommitIndex() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.commitIndex
+}
+
+func (r *RaftNode) GetLeaderHTTPAddr() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != Leader {
+		return ""
+	}
+	return r.peerAddrs[r.id]
+}
+
+func (r *RaftNode) lastLogInfo() (int, int64) {
+	last := r.log[len(r.log)-1]
+	return last.Index, last.Term
+}
+
+func (r *RaftNode) persist() {
+	if r.persister == nil {
+		return
+	}
+	if err := r.persister.Save(r.currentTerm, r.votedFor, r.log); err != nil {
+		logError("failed to persist state", "id", r.id, "error", err)
+	}
+}
+
+func (r *RaftNode) persistAndUnlock() {
+	r.persist()
+	r.mu.Unlock()
+}
+
+func (r *RaftNode) becomeFollower(term int64) {
+	r.state = Follower
+	r.currentTerm = term
+	r.votedFor = -1
+	r.persist()
+
+	select {
+	case r.resetElectionTimer <- struct{}{}:
+	default:
+	}
+
+	logInfo("became follower", "id", r.id, "term", term)
+}
+
+func (r *RaftNode) becomeLeader() {
+	r.state = Leader
+
+	lastIdx := r.log[len(r.log)-1].Index
+	for i := range r.peers {
+		r.nextIndex[i] = lastIdx + 1
+		r.matchIndex[i] = 0
+	}
+
+	go r.runHeartbeatLoop()
+
+	logInfo("became leader", "id", r.id, "term", r.currentTerm)
+}
+
+func (r *RaftNode) becomeCandidate() {
+	r.state = Candidate
+	r.currentTerm++
+	r.votedFor = r.id
+	r.persist()
+
+	logInfo("became candidate", "id", r.id, "term", r.currentTerm)
+}
+
+func (r *RaftNode) getStateString() string {
+	switch r.state {
+	case Follower:
+		return "follower"
+	case Candidate:
+		return "candidate"
+	case Leader:
+		return "leader"
+	default:
+		return "unknown"
+	}
+}
+
+func (r *RaftNode) signalApply() {
+	select {
+	case r.applySignal <- struct{}{}:
+	default:
+	}
+}
+
+func (r *RaftNode) runApplyLoop() {
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case <-r.applySignal:
+			r.mu.Lock()
+			for r.lastApplied < r.commitIndex {
+				r.lastApplied++
+				entry := r.log[r.lastApplied]
+				r.mu.Unlock()
+				r.applyCh <- ApplyMsg{
+					CommandValid: true,
+					Command:      entry.Command,
+					CommandIndex: entry.Index,
+				}
+				r.mu.Lock()
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *RaftNode) runElectionTimer() {
+	timer := time.NewTimer(randomTimeout())
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-r.stopCh:
+			return
+
+		case <-r.resetElectionTimer:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(randomTimeout())
+
+		case <-timer.C:
+			go r.startElection()
+			timer.Reset(randomTimeout())
+		}
+	}
+}
+
+func (r *RaftNode) runHeartbeatLoop() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case <-ticker.C:
+			r.mu.Lock()
+			if r.state != Leader {
+				r.mu.Unlock()
+				return
+			}
+			r.mu.Unlock()
+
+			for i := range r.peers {
+				if i == r.id {
+					continue
+				}
+				go r.replicateToPeer(i)
+			}
+		}
+	}
+}
+
+func (r *RaftNode) startElection() {
+	r.mu.Lock()
+	r.becomeCandidate()
+	term := r.currentTerm
+	lastLogIndex, lastLogTerm := r.lastLogInfo()
+	r.mu.Unlock()
+
+	var votes int64 = 1
+	var once sync.Once
+
+	for i := range r.peers {
+		if i == r.id {
+			continue
+		}
+		peerIdx := i
+		go func() {
+			reply, err := r.peers[peerIdx].RequestVote(nil, &RequestVoteArgs{
+				Term:         term,
+				CandidateID:  r.id,
+				LastLogIndex: lastLogIndex,
+				LastLogTerm:  lastLogTerm,
+			})
+			if err != nil {
+				return
+			}
+
+			r.mu.Lock()
+			defer r.mu.Unlock()
+
+			if reply.Term > r.currentTerm {
+				r.becomeFollower(reply.Term)
+				return
+			}
+
+			if !reply.VoteGranted || r.state != Candidate || r.currentTerm != term {
+				return
+			}
+
+			votes++
+			if votes > int64(len(r.peers)/2) {
+				once.Do(r.becomeLeader)
+			}
+		}()
+	}
+}
+
+func (r *RaftNode) replicateToPeer(peerIdx int) {
+	r.mu.Lock()
+	if r.state != Leader {
+		r.mu.Unlock()
+		return
+	}
+
+	ni := r.nextIndex[peerIdx]
+	prevLogIndex := ni - 1
+	prevLogTerm := int64(0)
+	if prevLogIndex >= 1 && prevLogIndex < len(r.log) {
+		prevLogTerm = r.log[prevLogIndex].Term
+	}
+
+	entries := make([]LogEntry, 0, len(r.log)-ni)
+	for i := ni; i < len(r.log); i++ {
+		entries = append(entries, r.log[i])
+	}
+
+	term := r.currentTerm
+	leaderCommit := r.commitIndex
+	r.mu.Unlock()
+
+	if len(entries) == 0 && prevLogIndex == 0 {
+		return
+	}
+
+	reply, err := r.peers[peerIdx].AppendEntries(nil, &AppendEntriesArgs{
+		Term:         term,
+		LeaderID:     r.id,
+		PrevLogIndex: prevLogIndex,
+		PrevLogTerm:  prevLogTerm,
+		Entries:      entries,
+		LeaderCommit: leaderCommit,
+	})
+	if err != nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if reply.Term > r.currentTerm {
+		r.becomeFollower(reply.Term)
+		return
+	}
+
+	if r.state != Leader || r.currentTerm != term {
+		return
+	}
+
+	if reply.Success {
+		newMatch := prevLogIndex + len(entries)
+		if newMatch > r.matchIndex[peerIdx] {
+			r.matchIndex[peerIdx] = newMatch
+			r.nextIndex[peerIdx] = newMatch + 1
+		}
+		r.tryAdvanceCommitIndex()
+	} else {
+		if reply.ConflictTerm == -1 {
+			r.nextIndex[peerIdx] = reply.ConflictIndex
+		} else {
+			found := -1
+			for i := len(r.log) - 1; i >= 1; i-- {
+				if r.log[i].Term == reply.ConflictTerm {
+					found = i
+					break
+				}
+			}
+			if found != -1 {
+				r.nextIndex[peerIdx] = found + 1
+			} else {
+				r.nextIndex[peerIdx] = reply.ConflictIndex
+			}
+		}
+		if r.nextIndex[peerIdx] < 1 {
+			r.nextIndex[peerIdx] = 1
+		}
+		go r.replicateToPeer(peerIdx)
+	}
+}
+
+func (r *RaftNode) tryAdvanceCommitIndex() {
+	for n := len(r.log) - 1; n > r.commitIndex; n-- {
+		if r.log[n].Term != r.currentTerm {
+			continue
+		}
+		count := 1
+		for i := range r.peers {
+			if i != r.id && r.matchIndex[i] >= n {
+				count++
+			}
+		}
+		if count > len(r.peers)/2 {
+			r.commitIndex = n
+			r.signalApply()
+			break
+		}
+	}
+}
+
+func (r *RaftNode) RequestVote(args *RequestVoteArgs) (*RequestVoteReply, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	reply := &RequestVoteReply{Term: r.currentTerm, VoteGranted: false}
+
+	if args.Term < r.currentTerm {
+		return reply, nil
+	}
+
+	if args.Term > r.currentTerm {
+		r.becomeFollower(args.Term)
+	}
+
+	myLastIdx, myLastTerm := r.lastLogInfo()
+	candidateUpToDate := args.LastLogTerm > myLastTerm ||
+		(args.LastLogTerm == myLastTerm && args.LastLogIndex >= myLastIdx)
+
+	if (r.votedFor == -1 || r.votedFor == args.CandidateID) && candidateUpToDate {
+		r.votedFor = args.CandidateID
+		r.persist()
+		reply.VoteGranted = true
+		select {
+		case r.resetElectionTimer <- struct{}{}:
+		default:
+		}
+	}
+
+	reply.Term = r.currentTerm
+	return reply, nil
+}
+
+func (r *RaftNode) AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	reply := &AppendEntriesReply{
+		Term:          r.currentTerm,
+		Success:       false,
+		ConflictIndex: -1,
+		ConflictTerm:  -1,
+	}
+
+	if args.Term < r.currentTerm {
+		return reply, nil
+	}
+
+	if args.Term > r.currentTerm {
+		r.becomeFollower(args.Term)
+	}
+
+	select {
+	case r.resetElectionTimer <- struct{}{}:
+	default:
+	}
+
+	prevIdx := args.PrevLogIndex
+	if prevIdx > 0 {
+		if prevIdx >= len(r.log) {
+			reply.ConflictIndex = len(r.log)
+			reply.ConflictTerm = -1
+			return reply, nil
+		}
+		if r.log[prevIdx].Term != args.PrevLogTerm {
+			reply.ConflictTerm = r.log[prevIdx].Term
+			for i := prevIdx; i >= 1 && r.log[i].Term == reply.ConflictTerm; i-- {
+				reply.ConflictIndex = i
+			}
+			return reply, nil
+		}
+	}
+
+	insertIdx := prevIdx + 1
+	for _, e := range args.Entries {
+		if insertIdx < len(r.log) {
+			if r.log[insertIdx].Term != e.Term {
+				r.log = r.log[:insertIdx]
+			} else {
+				insertIdx++
+				continue
+			}
+		}
+		r.log = append(r.log, LogEntry{
+			Term:    e.Term,
+			Index:   insertIdx,
+			Command: e.Command,
+		})
+		insertIdx++
+	}
+	r.persist()
+
+	if args.LeaderCommit > r.commitIndex {
+		r.commitIndex = min(args.LeaderCommit, r.log[len(r.log)-1].Index)
+		r.signalApply()
+	}
+
+	reply.Success = true
+	reply.Term = r.currentTerm
+	return reply, nil
+}
+
+func (r *RaftNode) InstallSnapshot(args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if args.Term < r.currentTerm {
+		return &InstallSnapshotReply{Term: r.currentTerm}, nil
+	}
+
+	if args.Term > r.currentTerm {
+		r.becomeFollower(args.Term)
+	}
+
+	return &InstallSnapshotReply{Term: r.currentTerm}, nil
+}
+
+func randomTimeout() time.Duration {
+	return time.Duration(150+rand.Intn(150)) * time.Millisecond
+}

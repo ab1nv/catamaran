@@ -1,0 +1,10 @@
+*.tmp
+/data/
+/vendor/
+/bin/
+.DS_Store
+*.exe
+*.exe~
+
+.env
+*.log
