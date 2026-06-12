@@ -68,13 +68,14 @@ func (t *InmemTransport) GetPeers(selfID int) PeerSet {
 
 	peers := make(PeerSet, maxID+1)
 	for i := range peers {
-		if h, ok := t.nodes[i]; ok && i != selfID {
-			peers[i] = &inmemPeer{id: i, transport: t, handler: h.handler}
-		} else {
+		if i == selfID {
 			peers[i] = &inmemPeerStub{id: i}
+			continue
+		}
+		if h, ok := t.nodes[i]; ok {
+			peers[i] = &inmemPeer{id: i, transport: t, handler: h.handler}
 		}
 	}
-	peers[selfID] = &inmemPeerStub{id: selfID}
 	return peers
 }
 

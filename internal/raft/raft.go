@@ -3,6 +3,7 @@ package raft
 import (
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,6 +21,7 @@ type RaftNode struct {
 	commitIndex int
 	lastApplied int
 	state       NodeState
+	leaderID    int
 
 	nextIndex  []int
 	matchIndex []int
@@ -29,6 +31,7 @@ type RaftNode struct {
 	applySignal        chan struct{}
 	resetElectionTimer chan struct{}
 	stopCh             chan struct{}
+	stopped            int32
 
 	snapshot *Snapshot
 }
@@ -53,6 +56,7 @@ func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister
 		commitIndex:        0,
 		lastApplied:        0,
 		state:              Follower,
+		leaderID:           -1,
 		nextIndex:          make([]int, len(peers)),
 		matchIndex:         make([]int, len(peers)),
 		persister:          persister,
@@ -87,7 +91,26 @@ func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister
 }
 
 func (r *RaftNode) Stop() {
+	if !atomic.CompareAndSwapInt32(&r.stopped, 0, 1) {
+		return
+	}
+	r.mu.Lock()
+	r.state = Follower
+	r.mu.Unlock()
 	close(r.stopCh)
+}
+
+func (r *RaftNode) SetPeers(peers PeerSet) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.peers = peers
+	r.nextIndex = make([]int, len(peers))
+	r.matchIndex = make([]int, len(peers))
+
+	select {
+	case r.resetElectionTimer <- struct{}{}:
+	default:
+	}
 }
 
 func (r *RaftNode) State() NodeState {
@@ -99,7 +122,7 @@ func (r *RaftNode) State() NodeState {
 func (r *RaftNode) LeaderID() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.id
+	return r.leaderID
 }
 
 func (r *RaftNode) CurrentTerm() int64 {
@@ -137,11 +160,6 @@ func (r *RaftNode) persist() {
 	}
 }
 
-func (r *RaftNode) persistAndUnlock() {
-	r.persist()
-	r.mu.Unlock()
-}
-
 func (r *RaftNode) becomeFollower(term int64) {
 	r.state = Follower
 	r.currentTerm = term
@@ -158,6 +176,7 @@ func (r *RaftNode) becomeFollower(term int64) {
 
 func (r *RaftNode) becomeLeader() {
 	r.state = Leader
+	r.leaderID = r.id
 
 	lastIdx := r.log[len(r.log)-1].Index
 	for i := range r.peers {
@@ -177,19 +196,6 @@ func (r *RaftNode) becomeCandidate() {
 	r.persist()
 
 	logInfo("became candidate", "id", r.id, "term", r.currentTerm)
-}
-
-func (r *RaftNode) getStateString() string {
-	switch r.state {
-	case Follower:
-		return "follower"
-	case Candidate:
-		return "candidate"
-	case Leader:
-		return "leader"
-	default:
-		return "unknown"
-	}
 }
 
 func (r *RaftNode) signalApply() {
@@ -261,10 +267,12 @@ func (r *RaftNode) runHeartbeatLoop() {
 				r.mu.Unlock()
 				return
 			}
+			peers := make(PeerSet, len(r.peers))
+			copy(peers, r.peers)
 			r.mu.Unlock()
 
-			for i := range r.peers {
-				if i == r.id {
+			for i := range peers {
+				if i == r.id || peers[i] == nil {
 					continue
 				}
 				go r.replicateToPeer(i)
@@ -275,21 +283,34 @@ func (r *RaftNode) runHeartbeatLoop() {
 
 func (r *RaftNode) startElection() {
 	r.mu.Lock()
+	if r.state == Leader || len(r.peers) == 0 {
+		r.mu.Unlock()
+		return
+	}
 	r.becomeCandidate()
 	term := r.currentTerm
 	lastLogIndex, lastLogTerm := r.lastLogInfo()
+
+	if len(r.peers) == 1 {
+		r.becomeLeader()
+		r.mu.Unlock()
+		return
+	}
+
+	peers := make(PeerSet, len(r.peers))
+	copy(peers, r.peers)
 	r.mu.Unlock()
 
 	var votes int64 = 1
 	var once sync.Once
 
-	for i := range r.peers {
-		if i == r.id {
+	for i := range peers {
+		if i == r.id || peers[i] == nil {
 			continue
 		}
 		peerIdx := i
 		go func() {
-			reply, err := r.peers[peerIdx].RequestVote(nil, &RequestVoteArgs{
+			reply, err := peers[peerIdx].RequestVote(nil, &RequestVoteArgs{
 				Term:         term,
 				CandidateID:  r.id,
 				LastLogIndex: lastLogIndex,
@@ -311,8 +332,7 @@ func (r *RaftNode) startElection() {
 				return
 			}
 
-			votes++
-			if votes > int64(len(r.peers)/2) {
+			if atomic.AddInt64(&votes, 1) > int64(len(r.peers)/2) {
 				once.Do(r.becomeLeader)
 			}
 		}()
@@ -340,13 +360,10 @@ func (r *RaftNode) replicateToPeer(peerIdx int) {
 
 	term := r.currentTerm
 	leaderCommit := r.commitIndex
+	peer := r.peers[peerIdx]
 	r.mu.Unlock()
 
-	if len(entries) == 0 && prevLogIndex == 0 {
-		return
-	}
-
-	reply, err := r.peers[peerIdx].AppendEntries(nil, &AppendEntriesArgs{
+	reply, err := peer.AppendEntries(nil, &AppendEntriesArgs{
 		Term:         term,
 		LeaderID:     r.id,
 		PrevLogIndex: prevLogIndex,
@@ -470,6 +487,8 @@ func (r *RaftNode) AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, 
 	if args.Term > r.currentTerm {
 		r.becomeFollower(args.Term)
 	}
+
+	r.leaderID = args.LeaderID
 
 	select {
 	case r.resetElectionTimer <- struct{}{}:
