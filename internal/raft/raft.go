@@ -137,6 +137,59 @@ func (r *RaftNode) CommitIndex() int {
 	return r.commitIndex
 }
 
+func (r *RaftNode) LastApplied() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastApplied
+}
+
+func (r *RaftNode) Submit(command []byte) (int, int64, bool) {
+	r.mu.Lock()
+
+	if r.state != Leader {
+		r.mu.Unlock()
+		return -1, 0, false
+	}
+
+	entry := LogEntry{
+		Term:    r.currentTerm,
+		Index:   r.log[len(r.log)-1].Index + 1,
+		Command: command,
+	}
+	r.log = append(r.log, entry)
+	r.persist()
+
+	idx := entry.Index
+	term := entry.Term
+
+	peers := make(PeerSet, len(r.peers))
+	copy(peers, r.peers)
+	r.mu.Unlock()
+
+	for i := range peers {
+		if i == r.id || peers[i] == nil {
+			continue
+		}
+		go r.replicateToPeer(i)
+	}
+
+	return idx, term, true
+}
+
+func (r *RaftNode) WaitForIndex(idx int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		applied := r.lastApplied
+		r.mu.Unlock()
+		if applied >= idx {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
 func (r *RaftNode) GetLeaderHTTPAddr() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
