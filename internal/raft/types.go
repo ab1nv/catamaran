@@ -2,7 +2,18 @@ package raft
 
 import (
 	"context"
+	"encoding/gob"
 )
+
+func init() {
+	gob.Register(LogEntry{})
+	gob.Register(RequestVoteArgs{})
+	gob.Register(RequestVoteReply{})
+	gob.Register(AppendEntriesArgs{})
+	gob.Register(AppendEntriesReply{})
+	gob.Register(InstallSnapshotArgs{})
+	gob.Register(InstallSnapshotReply{})
+}
 
 type NodeState int
 

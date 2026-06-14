@@ -86,7 +86,10 @@ func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister
 	go r.runElectionTimer()
 	go r.runApplyLoop()
 
-	logInfo("raft node started", "id", id, "term", r.currentTerm)
+	r.mu.Lock()
+	term := r.currentTerm
+	r.mu.Unlock()
+	logInfo("raft node started", "id", id, "term", term)
 	return r
 }
 
@@ -158,6 +161,9 @@ func (r *RaftNode) Submit(command []byte) (int, int64, bool) {
 	}
 	r.log = append(r.log, entry)
 	r.persist()
+
+	r.matchIndex[r.id] = entry.Index
+	r.tryAdvanceCommitIndex()
 
 	idx := entry.Index
 	term := entry.Term
