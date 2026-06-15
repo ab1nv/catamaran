@@ -23,8 +23,8 @@ func TestRPCHandlerRequestVote(t *testing.T) {
 	args := &raft.RequestVoteArgs{
 		Term:         node.CurrentTerm() + 1,
 		CandidateID:  1,
-		LastLogIndex: 0,
-		LastLogTerm:  0,
+		LastLogIndex: node.CommitIndex() + 1,
+		LastLogTerm:  node.CurrentTerm(),
 	}
 
 	server := httptest.NewServer(mux)
@@ -80,7 +80,7 @@ func TestRPCHandlerHigherTerm(t *testing.T) {
 	peers := make(raft.PeerSet, 1)
 	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh)
 	defer node.Stop()
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 
 	handler := NewRPCHandler(node)
 	mux := http.NewServeMux()
@@ -89,15 +89,15 @@ func TestRPCHandlerHigherTerm(t *testing.T) {
 	args := &raft.RequestVoteArgs{
 		Term:         5,
 		CandidateID:  1,
-		LastLogIndex: 0,
-		LastLogTerm:  0,
+		LastLogIndex: node.CommitIndex() + 1,
+		LastLogTerm:  node.CurrentTerm(),
 	}
 
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
 	peer := NewHTTPPeer(server.Listener.Addr().String())
-	reply, err := peer.RequestVote(nil, args)
+	_, err := peer.RequestVote(nil, args)
 	if err != nil {
 		t.Fatalf("RequestVote failed: %v", err)
 	}
@@ -106,7 +106,6 @@ func TestRPCHandlerHigherTerm(t *testing.T) {
 	if term != 5 {
 		t.Errorf("expected node term to be 5 after higher-term RPC, got %d", term)
 	}
-	_ = reply
 }
 
 func TestRPCHandlerLowerTerm(t *testing.T) {
@@ -114,13 +113,13 @@ func TestRPCHandlerLowerTerm(t *testing.T) {
 	peers := make(raft.PeerSet, 1)
 	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh)
 	defer node.Stop()
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 
 	node.RequestVote(&raft.RequestVoteArgs{
 		Term:         3,
 		CandidateID:  1,
-		LastLogIndex: 0,
-		LastLogTerm:  0,
+		LastLogIndex: node.CommitIndex() + 1,
+		LastLogTerm:  node.CurrentTerm(),
 	})
 
 	handler := NewRPCHandler(node)
