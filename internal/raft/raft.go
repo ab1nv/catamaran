@@ -237,11 +237,21 @@ func (r *RaftNode) becomeLeader() {
 	r.state = Leader
 	r.leaderID = r.id
 
+	r.log = append(r.log, LogEntry{
+		Term:    r.currentTerm,
+		Index:   r.log[len(r.log)-1].Index + 1,
+		Command: nil,
+	})
+	r.persist()
+
 	lastIdx := r.log[len(r.log)-1].Index
 	for i := range r.peers {
 		r.nextIndex[i] = lastIdx + 1
 		r.matchIndex[i] = 0
 	}
+	r.matchIndex[r.id] = lastIdx
+
+	r.tryAdvanceCommitIndex()
 
 	go r.runHeartbeatLoop()
 
