@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/abhinav/catamaran/internal/kvstore"
@@ -37,6 +39,7 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /kv/{key}", s.handlePut)
 	mux.HandleFunc("DELETE /kv/{key}", s.handleDelete)
 	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("POST /session", s.handleRegisterSession)
 }
 
 func (s *Server) RedirectToLeader(w http.ResponseWriter, r *http.Request) {
@@ -99,7 +102,25 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cmd := kvstore.Command{Op: "PUT", Key: key, Value: body.Value}
+	clientID := r.Header.Get("X-Client-ID")
+	seqNumStr := r.Header.Get("X-Seq-Num")
+	var seqNum uint64
+	if seqNumStr != "" {
+		var err error
+		seqNum, err = strconv.ParseUint(seqNumStr, 10, 64)
+		if err != nil {
+			s.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid X-Seq-Num"})
+			return
+		}
+	}
+
+	cmd := kvstore.Command{
+		Op:       "PUT",
+		Key:      key,
+		Value:    body.Value,
+		ClientID: clientID,
+		SeqNum:   seqNum,
+	}
 	data, err := kvstore.EncodeCommand(cmd)
 	if err != nil {
 		s.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "encode failed"})
@@ -182,6 +203,26 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"term":   s.node.CurrentTerm(),
 		"leader": s.node.LeaderID(),
 	})
+}
+
+func (s *Server) handleRegisterSession(w http.ResponseWriter, r *http.Request) {
+	clientID := r.Header.Get("X-Client-ID")
+	if clientID == "" {
+		clientID = generateUUID()
+	}
+	s.kv.RegisterSession(clientID)
+	s.writeJSON(w, http.StatusOK, map[string]string{
+		"client_id": clientID,
+	})
+}
+
+func generateUUID() string {
+	b := make([]byte, 16)
+	for i := range b {
+		b[i] = byte(time.Now().UnixNano()>>(i*4)) ^ byte(i*37)
+	}
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, data any) {
