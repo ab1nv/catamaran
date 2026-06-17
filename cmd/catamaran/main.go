@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,37 @@ import (
 	"github.com/abhinav/catamaran/internal/server"
 	"github.com/abhinav/catamaran/internal/transport"
 )
+
+type kvStateMachine struct {
+	kv *kvstore.KVStore
+}
+
+type kvSnapshot struct {
+	LastIncludedIndex int                       `json:"last_included_index"`
+	LastIncludedTerm  int64                     `json:"last_included_term"`
+	Data              map[string]string         `json:"data"`
+	Sessions          map[string]kvstore.ClientSession `json:"sessions"`
+}
+
+func (sm *kvStateMachine) TakeSnapshot(index int, term int64) ([]byte, error) {
+	data, sessions := sm.kv.SnapshotWithSessions()
+	snap := kvSnapshot{
+		LastIncludedIndex: index,
+		LastIncludedTerm:  term,
+		Data:              data,
+		Sessions:          sessions,
+	}
+	return json.Marshal(snap)
+}
+
+func (sm *kvStateMachine) RestoreSnapshot(snapData []byte) error {
+	var snap kvSnapshot
+	if err := json.Unmarshal(snapData, &snap); err != nil {
+		return err
+	}
+	sm.kv.RestoreWithSessions(snap.Data, snap.Sessions)
+	return nil
+}
 
 func main() {
 	var (
@@ -72,7 +104,8 @@ func main() {
 		httpPeers[i] = transport.NewHTTPPeer(peerList[i])
 	}
 
-	node := raft.NewRaftNode(id, httpPeers, peerList, persister, applyCh)
+	sm := &kvStateMachine{kv: kv}
+	node := raft.NewRaftNode(id, httpPeers, peerList, persister, applyCh, sm, 1000)
 	defer node.Stop()
 
 	apiServer := server.New(node, kv, httpAddr, peerList)
