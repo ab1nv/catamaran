@@ -33,16 +33,22 @@ type RaftNode struct {
 	stopCh             chan struct{}
 	stopped            int32
 
-	snapshot *Snapshot
+	snapshot         *Snapshot
+	sm               StateMachine
+	snapshotInterval int
 }
 
 type Snapshot struct {
 	LastIncludedIndex int
 	LastIncludedTerm  int64
-	Data              map[string]string
 }
 
-func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister, applyCh chan ApplyMsg) *RaftNode {
+type StateMachine interface {
+	TakeSnapshot(index int, term int64) ([]byte, error)
+	RestoreSnapshot(data []byte) error
+}
+
+func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister, applyCh chan ApplyMsg, sm StateMachine, snapshotInterval int) *RaftNode {
 	log := make([]LogEntry, 1)
 	log[0] = LogEntry{Term: 0, Index: 0}
 
@@ -64,6 +70,8 @@ func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister
 		applySignal:        make(chan struct{}, 1),
 		resetElectionTimer: make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
+		sm:                 sm,
+		snapshotInterval:   snapshotInterval,
 	}
 
 	if persister != nil {
@@ -283,7 +291,11 @@ func (r *RaftNode) runApplyLoop() {
 			r.mu.Lock()
 			for r.lastApplied < r.commitIndex {
 				r.lastApplied++
-				entry := r.log[r.lastApplied]
+				pos := r.lastApplied - r.log[0].Index
+				if pos <= 0 || pos >= len(r.log) {
+					continue
+				}
+				entry := r.log[pos]
 				r.mu.Unlock()
 				r.applyCh <- ApplyMsg{
 					CommandValid: true,
@@ -291,6 +303,9 @@ func (r *RaftNode) runApplyLoop() {
 					CommandIndex: entry.Index,
 				}
 				r.mu.Lock()
+				if r.snapshotInterval > 0 && r.lastApplied > 0 && r.lastApplied%r.snapshotInterval == 0 {
+					go r.takeSnapshot(r.lastApplied)
+				}
 			}
 			r.mu.Unlock()
 		}
@@ -416,6 +431,11 @@ func (r *RaftNode) replicateToPeer(peerIdx int) {
 	}
 
 	ni := r.nextIndex[peerIdx]
+	if ni <= r.log[0].Index {
+		r.mu.Unlock()
+		go r.sendInstallSnapshot(peerIdx)
+		return
+	}
 	prevLogIndex := ni - 1
 	prevLogTerm := int64(0)
 	if prevLogIndex >= 1 && prevLogIndex < len(r.log) {
@@ -488,18 +508,22 @@ func (r *RaftNode) replicateToPeer(peerIdx int) {
 }
 
 func (r *RaftNode) tryAdvanceCommitIndex() {
-	for n := len(r.log) - 1; n > r.commitIndex; n-- {
+	for n := len(r.log) - 1; n > 0; n-- {
+		entryIndex := r.log[n].Index
+		if entryIndex <= r.commitIndex {
+			continue
+		}
 		if r.log[n].Term != r.currentTerm {
 			continue
 		}
 		count := 1
 		for i := range r.peers {
-			if i != r.id && r.matchIndex[i] >= n {
+			if i != r.id && r.matchIndex[i] >= entryIndex {
 				count++
 			}
 		}
 		if count > len(r.peers)/2 {
-			r.commitIndex = n
+			r.commitIndex = entryIndex
 			r.signalApply()
 			break
 		}
@@ -566,15 +590,25 @@ func (r *RaftNode) AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, 
 
 	prevIdx := args.PrevLogIndex
 	if prevIdx > 0 {
-		if prevIdx >= len(r.log) {
-			reply.ConflictIndex = len(r.log)
+		if prevIdx < r.log[0].Index {
+			reply.ConflictIndex = r.log[len(r.log)-1].Index
 			reply.ConflictTerm = -1
 			return reply, nil
 		}
-		if r.log[prevIdx].Term != args.PrevLogTerm {
-			reply.ConflictTerm = r.log[prevIdx].Term
-			for i := prevIdx; i >= 1 && r.log[i].Term == reply.ConflictTerm; i-- {
-				reply.ConflictIndex = i
+
+		slicePos := prevIdx - r.log[0].Index
+		if slicePos >= len(r.log) {
+			reply.ConflictIndex = r.log[len(r.log)-1].Index + 1
+			reply.ConflictTerm = -1
+			return reply, nil
+		}
+		if r.log[slicePos].Term != args.PrevLogTerm {
+			reply.ConflictTerm = r.log[slicePos].Term
+			for i := slicePos; i >= 1 && r.log[i].Term == reply.ConflictTerm; i-- {
+				reply.ConflictIndex = r.log[i].Index
+			}
+			if reply.ConflictIndex == -1 {
+				reply.ConflictIndex = r.log[0].Index
 			}
 			return reply, nil
 		}
@@ -621,7 +655,115 @@ func (r *RaftNode) InstallSnapshot(args *InstallSnapshotArgs) (*InstallSnapshotR
 		r.becomeFollower(args.Term)
 	}
 
+	select {
+	case r.resetElectionTimer <- struct{}{}:
+	default:
+	}
+
+	r.applyCh <- ApplyMsg{
+		SnapshotValid: true,
+		Snapshot:      args.Data,
+		SnapshotIndex: int(args.LastIncludedIndex),
+		SnapshotTerm:  args.LastIncludedTerm,
+	}
+
 	return &InstallSnapshotReply{Term: r.currentTerm}, nil
+}
+
+func (r *RaftNode) takeSnapshot(snapshotIndex int) {
+	r.mu.Lock()
+	if snapshotIndex > len(r.log)-1 {
+		r.mu.Unlock()
+		return
+	}
+	snapshotTerm := r.log[snapshotIndex].Term
+	r.mu.Unlock()
+
+	if r.sm == nil {
+		return
+	}
+
+	snapData, err := r.sm.TakeSnapshot(snapshotIndex, snapshotTerm)
+	if err != nil {
+		logError("failed to take snapshot", "id", r.id, "index", snapshotIndex, "error", err)
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	newLog := make([]LogEntry, 1, len(r.log)-snapshotIndex)
+	newLog[0] = LogEntry{Term: snapshotTerm, Index: snapshotIndex}
+	newLog = append(newLog, r.log[snapshotIndex+1:]...)
+	r.log = newLog
+
+	r.snapshot = &Snapshot{
+		LastIncludedIndex: snapshotIndex,
+		LastIncludedTerm:  snapshotTerm,
+	}
+	r.persist()
+
+	logInfo("snapshot taken", "id", r.id, "index", snapshotIndex, "term", snapshotTerm)
+	_ = snapData
+}
+
+func (r *RaftNode) sliceIdx(absoluteIdx int) int {
+	return absoluteIdx - r.log[0].Index
+}
+
+func (r *RaftNode) sendInstallSnapshot(peerIdx int) {
+	r.mu.Lock()
+	if r.state != Leader {
+		r.mu.Unlock()
+		return
+	}
+
+	if r.sm == nil {
+		r.mu.Unlock()
+		return
+	}
+
+	lastIdx := r.log[0].Index
+	lastTerm := r.log[0].Term
+	term := r.currentTerm
+	peer := r.peers[peerIdx]
+	r.mu.Unlock()
+
+	if peer == nil {
+		return
+	}
+
+	snapData, err := r.sm.TakeSnapshot(lastIdx, lastTerm)
+	if err != nil {
+		logError("failed to get snapshot for peer", "id", r.id, "peer", peerIdx, "error", err)
+		return
+	}
+
+	reply, err := peer.InstallSnapshot(nil, &InstallSnapshotArgs{
+		Term:              term,
+		LeaderID:          r.id,
+		LastIncludedIndex: lastIdx,
+		LastIncludedTerm:  lastTerm,
+		Data:              snapData,
+	})
+	if err != nil {
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if reply.Term > r.currentTerm {
+		r.becomeFollower(reply.Term)
+		return
+	}
+
+	if r.state != Leader || r.currentTerm != term {
+		return
+	}
+
+	r.nextIndex[peerIdx] = lastIdx + 1
+	r.matchIndex[peerIdx] = lastIdx
 }
 
 func randomTimeout() time.Duration {
