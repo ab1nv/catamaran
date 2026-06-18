@@ -8,9 +8,11 @@ services:
       - "--id=0"
       - "--peers=node0:8080,node1:8080,node2:8080"
       - "--http=:8080"
+      - "--metrics=:9090"
       - "--data=/data"
     ports:
       - "8080:8080"
+      - "9090:9090"
     volumes:
       - node0_data:/data
 
@@ -22,9 +24,11 @@ services:
       - "--id=1"
       - "--peers=node0:8080,node1:8080,node2:8080"
       - "--http=:8080"
+      - "--metrics=:9090"
       - "--data=/data"
     ports:
       - "8081:8080"
+      - "9091:9090"
     volumes:
       - node1_data:/data
 
@@ -36,11 +40,37 @@ services:
       - "--id=2"
       - "--peers=node0:8080,node1:8080,node2:8080"
       - "--http=:8080"
+      - "--metrics=:9090"
       - "--data=/data"
     ports:
       - "8082:8080"
+      - "9092:9090"
     volumes:
       - node2_data:/data
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "19090:9090"
+    depends_on:
+      - node0
+      - node1
+      - node2
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
 
 volumes:
   node0_data:
