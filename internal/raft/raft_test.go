@@ -126,7 +126,7 @@ func TestNewRaftNodeDefaultState(t *testing.T) {
 
 	applyCh := make(chan raft.ApplyMsg, 10)
 
-	node := raft.NewRaftNode(0, nil, nil, raft.NewPersister(path), applyCh, nil, 0)
+	node := raft.NewRaftNode(0, nil, nil, raft.NewPersister(path), applyCh, nil, 0, raft.NopRecorder)
 	defer node.Stop()
 
 	if node.State() != raft.Follower {
@@ -152,7 +152,7 @@ func TestNewRaftNodeRestoresFromDisk(t *testing.T) {
 	}
 
 	applyCh := make(chan raft.ApplyMsg, 10)
-	node := raft.NewRaftNode(1, nil, nil, raft.NewPersister(path), applyCh, nil, 0)
+	node := raft.NewRaftNode(1, nil, nil, raft.NewPersister(path), applyCh, nil, 0, raft.NopRecorder)
 	defer node.Stop()
 
 	if node.CurrentTerm() != 5 {
@@ -166,8 +166,8 @@ func TestInmemTransport(t *testing.T) {
 	applyCh1 := make(chan raft.ApplyMsg, 10)
 	applyCh2 := make(chan raft.ApplyMsg, 10)
 
-	n1 := raft.NewRaftNode(0, nil, nil, nil, applyCh1, nil, 0)
-	n2 := raft.NewRaftNode(1, nil, nil, nil, applyCh2, nil, 0)
+	n1 := raft.NewRaftNode(0, nil, nil, nil, applyCh1, nil, 0, raft.NopRecorder)
+	n2 := raft.NewRaftNode(1, nil, nil, nil, applyCh2, nil, 0, raft.NopRecorder)
 	defer n1.Stop()
 	defer n2.Stop()
 
@@ -200,8 +200,8 @@ func TestInmemTransportIsolation(t *testing.T) {
 	applyCh0 := make(chan raft.ApplyMsg, 10)
 	applyCh1 := make(chan raft.ApplyMsg, 10)
 
-	n0 := raft.NewRaftNode(0, nil, nil, nil, applyCh0, nil, 0)
-	n1 := raft.NewRaftNode(1, nil, nil, nil, applyCh1, nil, 0)
+	n0 := raft.NewRaftNode(0, nil, nil, nil, applyCh0, nil, 0, raft.NopRecorder)
+	n1 := raft.NewRaftNode(1, nil, nil, nil, applyCh1, nil, 0, raft.NopRecorder)
 	defer n0.Stop()
 	defer n1.Stop()
 

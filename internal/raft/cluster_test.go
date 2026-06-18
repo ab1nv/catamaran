@@ -25,7 +25,7 @@ func newCluster(t *testing.T, n int) *testCluster {
 		dir := t.TempDir()
 		applyChs[i] = make(chan raft.ApplyMsg, 256)
 		persister := raft.NewPersister(filepath.Join(dir, "state.gob"))
-		nodes[i] = raft.NewRaftNode(i, nil, nil, persister, applyChs[i], nil, 0)
+		nodes[i] = raft.NewRaftNode(i, nil, nil, persister, applyChs[i], nil, 0, raft.NopRecorder)
 	}
 
 	for i := 0; i < n; i++ {
