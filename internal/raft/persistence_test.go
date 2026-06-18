@@ -28,7 +28,7 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 		}
 	}()
 
-	node := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh)
+	node := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh, nil, 0)
 	time.Sleep(500 * time.Millisecond)
 
 	numKeys := 50
@@ -72,7 +72,7 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 		}
 	}()
 
-	node2 := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh2)
+	node2 := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh2, nil, 0)
 	defer func() {
 		node2.Stop()
 		close(applyCh2)
@@ -120,7 +120,7 @@ func TestPersistedStateSurvivesCrash(t *testing.T) {
 
 	peers := make(raft.PeerSet, 1)
 	applyCh := make(chan raft.ApplyMsg, 64)
-	node := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh)
+	node := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh, nil, 0)
 	time.Sleep(500 * time.Millisecond)
 
 	cmd := kvstore.Command{Op: "PUT", Key: "hello", Value: "world"}
@@ -141,7 +141,7 @@ func TestPersistedStateSurvivesCrash(t *testing.T) {
 	}
 
 	applyCh2 := make(chan raft.ApplyMsg, 64)
-	node2 := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh2)
+	node2 := raft.NewRaftNode(0, peers, nil, raft.NewPersister(path), applyCh2, nil, 0)
 	defer node2.Stop()
 
 	term := node2.CurrentTerm()

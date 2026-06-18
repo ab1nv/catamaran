@@ -1,6 +1,8 @@
 package raft
 
 import (
+	"context"
+	"errors"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -202,6 +204,81 @@ func (r *RaftNode) WaitForIndex(idx int, timeout time.Duration) bool {
 		time.Sleep(5 * time.Millisecond)
 	}
 	return false
+}
+
+func (r *RaftNode) ReadIndex(ctx context.Context) (int, error) {
+	r.mu.Lock()
+	if r.state != Leader {
+		r.mu.Unlock()
+		return 0, errors.New("not leader")
+	}
+	readIdx := r.commitIndex
+	r.mu.Unlock()
+
+	confirmCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if !r.confirmLeadership(confirmCtx) {
+		return 0, errors.New("could not confirm leadership")
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		r.mu.Lock()
+		applied := r.lastApplied
+		r.mu.Unlock()
+		if applied >= readIdx {
+			return readIdx, nil
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	return 0, errors.New("read timed out waiting for state machine")
+}
+
+func (r *RaftNode) confirmLeadership(ctx context.Context) bool {
+	r.mu.Lock()
+	if r.state != Leader {
+		r.mu.Unlock()
+		return false
+	}
+	term := r.currentTerm
+	lastLogIdx, lastLogTerm := r.lastLogInfo()
+	commit := r.commitIndex
+	peers := make(PeerSet, len(r.peers))
+	copy(peers, r.peers)
+	r.mu.Unlock()
+
+	var acks int64 = 1
+	n := 0
+	for i := range peers {
+		if peers[i] != nil && i != r.id {
+			n++
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := range peers {
+		if i == r.id || peers[i] == nil {
+			continue
+		}
+		peer := peers[i]
+		wg.Add(1)
+		go func(p Peer) {
+			defer wg.Done()
+			args := &AppendEntriesArgs{
+				Term:         term,
+				LeaderID:     r.id,
+				PrevLogIndex: lastLogIdx,
+				PrevLogTerm:  lastLogTerm,
+				LeaderCommit: commit,
+			}
+			reply, err := p.AppendEntries(ctx, args)
+			if err == nil && reply.Success {
+				atomic.AddInt64(&acks, 1)
+			}
+		}(peer)
+	}
+	wg.Wait()
+	return int(atomic.LoadInt64(&acks)) > (n+1)/2
 }
 
 func (r *RaftNode) GetLeaderHTTPAddr() string {

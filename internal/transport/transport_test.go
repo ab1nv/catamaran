@@ -12,7 +12,7 @@ import (
 func TestRPCHandlerRequestVote(t *testing.T) {
 	applyCh := make(chan raft.ApplyMsg, 10)
 	peers := make(raft.PeerSet, 1)
-	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh)
+	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh, nil, 0)
 	defer node.Stop()
 	time.Sleep(500 * time.Millisecond)
 
@@ -46,7 +46,7 @@ func TestRPCHandlerRequestVote(t *testing.T) {
 func TestRPCHandlerAppendEntries(t *testing.T) {
 	applyCh := make(chan raft.ApplyMsg, 10)
 	peers := make(raft.PeerSet, 1)
-	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh)
+	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh, nil, 0)
 	defer node.Stop()
 	time.Sleep(200 * time.Millisecond)
 
@@ -78,7 +78,7 @@ func TestRPCHandlerAppendEntries(t *testing.T) {
 func TestRPCHandlerHigherTerm(t *testing.T) {
 	applyCh := make(chan raft.ApplyMsg, 10)
 	peers := make(raft.PeerSet, 1)
-	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh)
+	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh, nil, 0)
 	defer node.Stop()
 	time.Sleep(500 * time.Millisecond)
 
@@ -111,7 +111,7 @@ func TestRPCHandlerHigherTerm(t *testing.T) {
 func TestRPCHandlerLowerTerm(t *testing.T) {
 	applyCh := make(chan raft.ApplyMsg, 10)
 	peers := make(raft.PeerSet, 1)
-	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh)
+	node := raft.NewRaftNode(0, peers, []string{":8080"}, nil, applyCh, nil, 0)
 	defer node.Stop()
 	time.Sleep(500 * time.Millisecond)
 
