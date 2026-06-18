@@ -30,7 +30,7 @@ func startTestServer(t *testing.T) (*Server, *raft.RaftNode, *kvstore.KVStore) {
 
 	peerAddrs := []string{":8080"}
 	peers := make(raft.PeerSet, 1)
-	node := raft.NewRaftNode(0, peers, peerAddrs, nil, applyCh)
+	node := raft.NewRaftNode(0, peers, peerAddrs, nil, applyCh, nil, 0)
 	time.Sleep(500 * time.Millisecond)
 
 	srv := New(node, kv, ":8080", peerAddrs)
@@ -167,7 +167,7 @@ func TestRedirectOnFollower(t *testing.T) {
 	kv := kvstore.New()
 	applyCh := make(chan raft.ApplyMsg, 64)
 
-	node := raft.NewRaftNode(0, make(raft.PeerSet, 2), []string{":8080", ":8081"}, nil, applyCh)
+	node := raft.NewRaftNode(0, make(raft.PeerSet, 2), []string{":8080", ":8081"}, nil, applyCh, nil, 0)
 	defer node.Stop()
 	time.Sleep(100 * time.Millisecond)
 

@@ -67,19 +67,34 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	v, ok := s.kv.Get(key)
-	if !ok {
-		s.writeJSON(w, http.StatusNotFound, map[string]string{
-			"error": "key not found",
-			"key":   key,
-		})
+	if r.URL.Query().Get("stale") == "true" {
+		v, ok := s.kv.Get(key)
+		if !ok {
+			s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "key not found", "key": key})
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]string{"key": key, "value": v})
 		return
 	}
 
-	s.writeJSON(w, http.StatusOK, map[string]string{
-		"key":   key,
-		"value": v,
-	})
+	if s.node.State() != raft.Leader {
+		s.RedirectToLeader(w, r)
+		return
+	}
+
+	_, err := s.node.ReadIndex(r.Context())
+	if err != nil {
+		s.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+
+	v, ok := s.kv.Get(key)
+	if !ok {
+		s.writeJSON(w, http.StatusNotFound, map[string]string{"error": "key not found", "key": key})
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]string{"key": key, "value": v})
 }
 
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
