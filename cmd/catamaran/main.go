@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/abhinav/catamaran/internal/kvstore"
+	"github.com/abhinav/catamaran/internal/metrics"
 	"github.com/abhinav/catamaran/internal/raft"
 	"github.com/abhinav/catamaran/internal/server"
 	"github.com/abhinav/catamaran/internal/transport"
@@ -51,15 +52,17 @@ func (sm *kvStateMachine) RestoreSnapshot(snapData []byte) error {
 
 func main() {
 	var (
-		id       int
-		peers    string
-		httpAddr string
-		dataDir  string
+		id        int
+		peers     string
+		httpAddr  string
+		dataDir   string
+		metricsAddr string
 	)
 	flag.IntVar(&id, "id", 0, "node ID")
 	flag.StringVar(&peers, "peers", "", "comma-separated peer HTTP addresses (includes self)")
 	flag.StringVar(&httpAddr, "http", ":8080", "HTTP listen address")
 	flag.StringVar(&dataDir, "data", "/tmp/catamaran", "data directory for persisted state")
+	flag.StringVar(&metricsAddr, "metrics", ":9090", "metrics listen address")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
@@ -104,8 +107,11 @@ func main() {
 		httpPeers[i] = transport.NewHTTPPeer(peerList[i])
 	}
 
+	recorder := metrics.NewRecorder(id)
+	metrics.StartMetricsEndpoint(metricsAddr)
+
 	sm := &kvStateMachine{kv: kv}
-	node := raft.NewRaftNode(id, httpPeers, peerList, persister, applyCh, sm, 1000)
+	node := raft.NewRaftNode(id, httpPeers, peerList, persister, applyCh, sm, 1000, recorder)
 	defer node.Stop()
 
 	apiServer := server.New(node, kv, httpAddr, peerList)

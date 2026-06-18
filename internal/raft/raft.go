@@ -38,6 +38,7 @@ type RaftNode struct {
 	snapshot         *Snapshot
 	sm               StateMachine
 	snapshotInterval int
+	recorder         MetricsRecorder
 }
 
 type Snapshot struct {
@@ -50,7 +51,29 @@ type StateMachine interface {
 	RestoreSnapshot(data []byte) error
 }
 
-func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister, applyCh chan ApplyMsg, sm StateMachine, snapshotInterval int) *RaftNode {
+type MetricsRecorder interface {
+	RecordTerm(term int64)
+	RecordState(state int)
+	RecordElection()
+	RecordCommitLatency(d time.Duration)
+	RecordLogLength(length int)
+	RecordReplicationLag(peer int, lag int)
+	RecordRPC(method string, success bool)
+}
+
+type nopRecorder struct{}
+
+func (nopRecorder) RecordTerm(int64)                     {}
+func (nopRecorder) RecordState(int)                      {}
+func (nopRecorder) RecordElection()                      {}
+func (nopRecorder) RecordCommitLatency(time.Duration)    {}
+func (nopRecorder) RecordLogLength(int)                  {}
+func (nopRecorder) RecordReplicationLag(int, int)         {}
+func (nopRecorder) RecordRPC(string, bool)               {}
+
+var NopRecorder MetricsRecorder = nopRecorder{}
+
+func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister, applyCh chan ApplyMsg, sm StateMachine, snapshotInterval int, recorder MetricsRecorder) *RaftNode {
 	log := make([]LogEntry, 1)
 	log[0] = LogEntry{Term: 0, Index: 0}
 
@@ -74,6 +97,7 @@ func NewRaftNode(id int, peers PeerSet, peerAddrs []string, persister *Persister
 		stopCh:             make(chan struct{}),
 		sm:                 sm,
 		snapshotInterval:   snapshotInterval,
+		recorder:           recorder,
 	}
 
 	if persister != nil {
@@ -315,6 +339,8 @@ func (r *RaftNode) becomeFollower(term int64) {
 	default:
 	}
 
+	r.recorder.RecordTerm(term)
+	r.recorder.RecordState(int(Follower))
 	logInfo("became follower", "id", r.id, "term", term)
 }
 
@@ -323,9 +349,10 @@ func (r *RaftNode) becomeLeader() {
 	r.leaderID = r.id
 
 	r.log = append(r.log, LogEntry{
-		Term:    r.currentTerm,
-		Index:   r.log[len(r.log)-1].Index + 1,
-		Command: nil,
+		Term:       r.currentTerm,
+		Index:      r.log[len(r.log)-1].Index + 1,
+		Command:    nil,
+		AppendedAt: time.Now(),
 	})
 	r.persist()
 
@@ -338,6 +365,9 @@ func (r *RaftNode) becomeLeader() {
 
 	r.tryAdvanceCommitIndex()
 
+	r.recorder.RecordState(int(Leader))
+	r.recorder.RecordTerm(r.currentTerm)
+
 	go r.runHeartbeatLoop()
 
 	logInfo("became leader", "id", r.id, "term", r.currentTerm)
@@ -349,6 +379,9 @@ func (r *RaftNode) becomeCandidate() {
 	r.votedFor = r.id
 	r.persist()
 
+	r.recorder.RecordElection()
+	r.recorder.RecordTerm(r.currentTerm)
+	r.recorder.RecordState(int(Candidate))
 	logInfo("became candidate", "id", r.id, "term", r.currentTerm)
 }
 
@@ -378,6 +411,9 @@ func (r *RaftNode) runApplyLoop() {
 					CommandValid: true,
 					Command:      entry.Command,
 					CommandIndex: entry.Index,
+				}
+				if !entry.AppendedAt.IsZero() {
+					r.recorder.RecordCommitLatency(time.Since(entry.AppendedAt))
 				}
 				r.mu.Lock()
 				if r.snapshotInterval > 0 && r.lastApplied > 0 && r.lastApplied%r.snapshotInterval == 0 {
@@ -428,6 +464,16 @@ func (r *RaftNode) runHeartbeatLoop() {
 				r.mu.Unlock()
 				return
 			}
+
+			r.recorder.RecordLogLength(len(r.log))
+			for i := range r.matchIndex {
+				if i == r.id {
+					continue
+				}
+				lag := r.log[len(r.log)-1].Index - r.matchIndex[i]
+				r.recorder.RecordReplicationLag(i, lag)
+			}
+
 			peers := make(PeerSet, len(r.peers))
 			copy(peers, r.peers)
 			r.mu.Unlock()
@@ -538,8 +584,10 @@ func (r *RaftNode) replicateToPeer(peerIdx int) {
 		LeaderCommit: leaderCommit,
 	})
 	if err != nil {
+		r.recorder.RecordRPC("append_entries", false)
 		return
 	}
+	r.recorder.RecordRPC("append_entries", reply.Success)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -636,6 +684,7 @@ func (r *RaftNode) RequestVote(args *RequestVoteArgs) (*RequestVoteReply, error)
 	}
 
 	reply.Term = r.currentTerm
+	r.recorder.RecordRPC("request_vote", reply.VoteGranted)
 	return reply, nil
 }
 
@@ -717,6 +766,7 @@ func (r *RaftNode) AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, 
 
 	reply.Success = true
 	reply.Term = r.currentTerm
+	r.recorder.RecordRPC("append_entries", true)
 	return reply, nil
 }
 

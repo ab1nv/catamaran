@@ -3,6 +3,7 @@ package raft
 import (
 	"context"
 	"encoding/gob"
+	"time"
 )
 
 func init() {
@@ -37,9 +38,10 @@ func (s NodeState) String() string {
 }
 
 type LogEntry struct {
-	Term    int64
-	Index   int
-	Command []byte
+	Term       int64
+	Index      int
+	Command    []byte
+	AppendedAt time.Time
 }
 
 type ApplyMsg struct {
